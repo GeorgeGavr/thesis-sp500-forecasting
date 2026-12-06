@@ -27,7 +27,8 @@ var/
 *.egg-info/
 .installed.cfg
 *.egg
-data/**/*.csv# Μοντέλα και ενδιάμεσα αποτελέσματα
+data/**/*.csv
+# Μοντέλα και ενδιάμεσα αποτελέσματα
 models/*.pt
 !models/return_dist/
 results/plots/run_*/
