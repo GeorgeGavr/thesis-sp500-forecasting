@@ -1,5 +1,5 @@
 """
-Έλεγχοι που ζήτησε ο επιβλέπων, πάνω στο πρωτόκολλο v2 του return_distribution_experiment.py
+Συμπληρωματικοί έλεγχοι στο πρωτόκολλο v2 του return_distribution_experiment.py
 (ίδια folds, embargo 5 ημερών, validation μόνο για επιλογή εποχών, επανεκπαίδευση σε train+val,
 5 σπόροι, σ από log Σr², αξιολόγηση με Student-t).
 
@@ -36,14 +36,9 @@
 
 Το --series logret πρέπει να αναπαράγει το κύριο πείραμα της εργασίας (έλεγχος ορθότητας).
 
-4. ΕΠΙΠΛΕΟΝ ΕΛΕΓΧΟΙ
-   --models ...,GARCH       baseline GARCH(1,1) (variance targeting, Gaussian QML, μόνο scipy): πρόβλεψη 5 ημερών
-                            σ² = Σ_{i=1..5} [v + (α+β)^(i-1) (h_{j+1} − v)]. Δεν επηρεάζεται από το --shuffle-labels.
-   --shuffle-labels         ανακατεύει τους στόχους του train+val (όπως στο return_distribution_experiment.py)·
-                            το HARsigma εκπαιδεύεται επίσης στους ανακατεμένους στόχους. Το test μένει αληθινό.
+Έλεγχος με ανακατεμένους στόχους, όπως στο return_distribution_experiment.py:
+   --shuffle-labels         ανακατεύει τους στόχους του train+val· το test μένει αληθινό.
    --shuffle-seed N         σπόρος του ανακατέματος (στην εργασία: 0 και 1)
-   --seq-len N              μήκος παραθύρου εισόδου (προεπιλογή 20)
-   Πάντα: πίνακας ΔNLL ανά fold (_perfold.csv) και σύγκριση χωρίς τα folds κρίσεων (2008-09, 2020).
 """
 import argparse
 import os
@@ -54,8 +49,6 @@ import warnings
 import numpy as np
 import pandas as pd
 from scipy import stats
-from scipy.optimize import minimize
-from scipy.signal import lfilter
 from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.preprocessing import StandardScaler
 
@@ -142,79 +135,7 @@ def direction_tests(y, mu, fold_idx, n_folds):
 
 
 # --------------------------------------------------------------------------------------
-# GARCH(1,1) baseline
-# --------------------------------------------------------------------------------------
-def _garch_h(e, omega, alpha, beta, h0):
-    """h[t] = ω + α e[t-1]² + β h[t-1], με h[0] = h0. Επιστρέφει h[0..n] (n+1 τιμές: η τελευταία είναι η πρόβλεψη του επόμενου βήματος)."""
-    n = len(e)
-    x = np.empty(n + 1)
-    x[0] = h0
-    x[1:] = omega + alpha * e ** 2
-    h = np.empty(n + 1)
-    h[0] = h0
-    h[1:], _ = lfilter([1.0], [1.0, -beta], x[1:], zi=[beta * h0])
-    return h
-
-
-def garch_sigma5(r, fit_end, pred_rows, horizon=HORIZON):
-    """σ 5 ημερών από GARCH(1,1) με variance targeting. r: ημερήσια σειρά (NaN στην αρχή), fit_end: τελευταία γραμμή του fit.
-    Η πρόβλεψη στη γραμμή j χρησιμοποιεί μόνο r[..j]. Η κλίμακα κανονικοποιείται (δεν αλλάζει το αποτέλεσμα, βελτιώνει τη βελτιστοποίηση)."""
-    r = np.asarray(r, dtype=np.float64)
-    first = int(np.argmax(np.isfinite(r)))
-    x = r[first:fit_end + 1]
-    m, scale = x.mean(), x.std()
-    e_all = np.nan_to_num((r[first:] - m) / scale)          # τυποποιημένα κατάλοιπα όλης της σειράς
-    e_fit = e_all[: fit_end + 1 - first]
-    v = 1.0                                                  # διασπορά-στόχος (μετά την τυποποίηση)
-
-    def nll(th):
-        a, b = th
-        if a < 0 or b < 0 or a + b >= 0.9999:
-            return 1e10
-        h = _garch_h(e_fit, v * (1 - a - b), a, b, v)[:-1]
-        h = np.maximum(h, 1e-12)
-        return 0.5 * np.sum(np.log(h) + e_fit ** 2 / h)
-
-    best = None
-    for start in ((0.08, 0.90), (0.15, 0.80), (0.05, 0.60)):
-        res = minimize(nll, start, method="Nelder-Mead", options=dict(xatol=1e-5, fatol=1e-7, maxiter=400))
-        if best is None or res.fun < best.fun:
-            best = res
-    a, b = best.x
-    if a < 0 or b < 0 or a + b >= 0.9999:
-        a, b = 0.08, 0.90
-    omega = v * (1 - a - b)
-    h = _garch_h(e_all, omega, a, b, v)                      # h[t] = διασπορά της e[t] δεδομένου του t-1 · h[t+1] χρησιμοποιεί την e[t]
-    phi = a + b
-    rows = np.asarray(pred_rows) - first
-    h1 = h[rows + 1]                                         # πρόβλεψη διασποράς για την επόμενη ημέρα στη γραμμή j
-    s2 = sum(v + phi ** (i - 1) * (h1 - v) for i in range(1, horizon + 1))
-    return np.sqrt(np.maximum(s2, 1e-12)) * scale
-
-
-# --------------------------------------------------------------------------------------
-def crisis_flags(dates_by_fold):
-    """True για folds με test που καλύπτει τις κρίσεις 2008-09 ή 2020."""
-    wins = [(pd.Timestamp("2008-09-15"), pd.Timestamp("2009-03-31")),
-            (pd.Timestamp("2020-02-20"), pd.Timestamp("2020-04-30"))]
-    out = []
-    for d0, d1 in dates_by_fold:
-        out.append(any(d0 <= b and d1 >= a for a, b in wins))
-    return np.array(out)
-
-
-def fold_stats(fd):
-    """fd: ΔNLL ανά fold. Μέσος όρος, μονόπλευρο t-test και sign test."""
-    n = len(fd)
-    t_p = float(stats.ttest_1samp(fd, 0, alternative="less").pvalue) if n > 2 else np.nan
-    wins = int((fd < 0).sum())
-    return dict(n_folds=n, mean=float(fd.mean()), better=f"{wins}/{n}", t_p=t_p,
-                sign_p=float(stats.binomtest(wins, n, 0.5, alternative="greater").pvalue) if n else np.nan)
-
-
-# --------------------------------------------------------------------------------------
 def main():
-    global SEQ_LEN
     ap = argparse.ArgumentParser()
     ap.add_argument("--series", default="logret", choices=["logret", "diff1", "diff2"])
     ap.add_argument("--mu-window", type=int, default=252, help="ημέρες για το κυλιόμενο μ")
@@ -222,15 +143,12 @@ def main():
     ap.add_argument("--root", default=None, help="ρίζα του repo (προεπιλογή: δύο φάκελοι πάνω από το script)")
     ap.add_argument("--features", default="regime", choices=["regime", "base"])
     ap.add_argument("--folds", type=int, default=ve.N_FOLDS)
-    ap.add_argument("--models", default="Const,HARsigma,GARCH,Ridge+HARsigma,LSTM,BiLSTM,BiLSTM+Attn")
+    ap.add_argument("--models", default="Const,HARsigma,Ridge+HARsigma,LSTM,BiLSTM,BiLSTM+Attn")
     ap.add_argument("--dist", default="t", choices=["t", "gauss"])
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--shuffle-labels", action="store_true", help="έλεγχος: ανακατεμένοι στόχοι στο train+val")
     ap.add_argument("--shuffle-seed", type=int, default=0)
-    ap.add_argument("--seq-len", type=int, default=ve.SEQ_LEN, help="μήκος παραθύρου εισόδου (ημέρες)")
     args = ap.parse_args()
-    if args.seq_len != ve.SEQ_LEN:
-        ve.SEQ_LEN = rde.SEQ_LEN = SEQ_LEN = args.seq_len
 
     root = args.root or os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     seeds = SEEDS[:1] if args.quick else SEEDS
@@ -253,7 +171,6 @@ def main():
     feats = base_cols + ve.REGIME_COLS if args.features == "regime" else base_cols
 
     tag = (f"diffmu_{args.series}_{args.features}_f{args.folds}" + ("_t" if args.dist == "t" else "")
-           + (f"_w{args.seq_len}" if args.seq_len != 20 else "")
            + (f"_shuffled{args.shuffle_seed}" if args.shuffle_labels else ""))
     first_ok = int(df[ve.REGIME_COLS + ["persist"]].dropna().index[0])
     first_valid = first_ok + SEQ_LEN - 1
@@ -275,9 +192,6 @@ def main():
         stationarity_report("στόχου", r_target)
     print("=" * 80)
 
-    r_np = r_target.values.astype(np.float64)
-    dates = df["Date"].values
-    fold_dates = [(pd.Timestamp(dates[f["test"][0]]), pd.Timestamp(dates[f["test"][-1]])) for f in folds]
     shuf_rng = np.random.default_rng(args.shuffle_seed)
     Y, NU = [], []
     SIG = {m: [] for m in models}
@@ -326,8 +240,6 @@ def main():
                 st = np.full(len(yte), sd2)
             elif m == "HARsigma":
                 st = har_sigma(fit_rows, f["test"])
-            elif m == "GARCH":
-                st = garch_sigma5(r_np, int(fit_rows[-1]), f["test"])
             elif m == "Ridge+HARsigma":
                 own = Ridge(alpha=rde.RIDGE_ALPHA_RET).fit(Xfit[:, -1, :], yr[fit_rows]).predict(Xte[:, -1, :])
                 st = har_sigma(fit_rows, f["test"])
@@ -385,7 +297,7 @@ def main():
                           κρίση=rde.verdict(c, "αναφορά")))
 
     for m in models:
-        if m in ("Const", BENCH, "GARCH"):
+        if m in ("Const", BENCH):
             continue
         if m in NN_KINDS:       # το Ridge+HARsigma έχει το ίδιο σ με το HAR: η σύγκριση σ δεν έχει νόημα
             add("(1) σ μόνο, μ σταθερό: μοντέλο έναντι HARsigma", (m, "c"), (BENCH, "c"), m)
@@ -394,11 +306,6 @@ def main():
             add("(3) όπως στην εργασία: μ μοντέλου έναντι HARsigma με σταθερό μ", (m, "own"), (BENCH, "c"), m)
             add("(4) τι προσθέτει το μ του μοντέλου (έναντι σταθερού μ)", (m, "own"), (m, "c"), m)
     add("(5) κυλιόμενο έναντι σταθερού μ, με σ του HAR", (BENCH, "r"), (BENCH, "c"), BENCH)
-    if "GARCH" in models:
-        add("(6) σ μόνο, μ σταθερό: GARCH έναντι HARsigma", ("GARCH", "c"), (BENCH, "c"), "GARCH")
-        for m in models:
-            if m in NN_KINDS:
-                add("(7) σ μόνο, μ σταθερό: μοντέλο έναντι GARCH", (m, "c"), ("GARCH", "c"), m)
     T2 = pd.DataFrame(comps).round(4)
 
     up = (y > 0)
@@ -410,33 +317,11 @@ def main():
         drows.append(dict(πρόβλεψη_προσήμου=name, **d))
     T3 = pd.DataFrame(drows).round(4)
 
-    # ---- ΔNLL ανά fold (σ μόνο, σταθερό μ) και χωρίς τα folds κρίσεων ----
-    crisis = crisis_flags(fold_dates)
-    pf = pd.DataFrame(dict(fold=np.arange(1, n_folds + 1),
-                           test_από=[a.date() for a, _ in fold_dates], test_έως=[b.date() for _, b in fold_dates],
-                           κρίση=crisis))
-    cmp_models = [m for m in models if m in NN_KINDS or m == "GARCH"]   # Ridge+HARsigma έχει το ίδιο σ με το HAR
-    fold_d = {}
-    for m in cmp_models:
-        d = nll[(m, "c")] - nll[(BENCH, "c")]
-        fd = np.array([d[fold_idx == i].mean() for i in range(n_folds)])
-        fold_d[m] = fd
-        pf[f"ΔNLL_{m}_vs_HAR"] = fd
-    pf = pf.round(4)
-    rob = []
-    for m in cmp_models:
-        for label, mask in (("όλα τα folds", np.ones(n_folds, bool)), ("χωρίς folds κρίσεων", ~crisis)):
-            if mask.sum() > 2:
-                rob.append(dict(μοντέλο=m, folds=label, **fold_stats(fold_d[m][mask])))
-    T4 = pd.DataFrame(rob).round(4)
-
     out = os.path.join(root, "results", "tables")
     os.makedirs(out, exist_ok=True)
     T1.to_csv(os.path.join(out, f"{tag}_nll.csv"), index=False)
     T2.to_csv(os.path.join(out, f"{tag}_comparisons.csv"), index=False)
     T3.to_csv(os.path.join(out, f"{tag}_direction.csv"), index=False)
-    pf.to_csv(os.path.join(out, f"{tag}_perfold.csv"), index=False)
-    T4.to_csv(os.path.join(out, f"{tag}_crisis_robustness.csv"), index=False)
     if history:
         pd.DataFrame(history).round(4).to_csv(os.path.join(out, f"{tag}_history.csv"), index=False)
     np.savez(os.path.join(root, "results", f"{tag}_predictions.npz"), y=y, fold=fold_idx, mu_const=mu_c, mu_roll=mu_r,
@@ -451,12 +336,8 @@ def main():
     print(T2.to_string(index=False))
     print(f"\n3. Έλεγχος προσήμων (μονόπλευρος). Ποσοστό «πάντα άνοδος» σε όλες τις γραμμές: {up.mean():.4f}")
     print(T3.to_string(index=False))
-    print("\n4. ΔNLL ανά fold έναντι HARsigma (σ μόνο, σταθερό μ· αρνητικό = καλύτερο το μοντέλο). κρίση=True: το test καλύπτει 2008-09 ή 2020")
-    print(pf.to_string(index=False))
-    print("\n5. Ισχυρότητα: όλα τα folds έναντι χωρίς τα folds κρίσεων (σ μόνο, σταθερό μ)")
-    print(T4.to_string(index=False))
     if args.shuffle_labels:
-        print("\n[!] SHUFFLE: οι τιμές (1)/(2) πρέπει να ΜΗΝ δείχνουν καλύτερο από το HARsigma· το GARCH δεν επηρεάζεται από το ανακάτεμα.")
+        print("\n[!] SHUFFLE: οι τιμές (1)/(2) πρέπει να ΜΗΝ δείχνουν καλύτερο από το HARsigma.")
     print(f"\nΑρχεία: {out}")
     if args.series != "logret":
         print("\n[i] Στα diff1/diff2 ο στόχος είναι μεταβολή τιμής σε μονάδες δείκτη και όχι ποσοστιαία απόδοση: "
