@@ -4,7 +4,7 @@
 Εξετάζεται αν Bi-LSTM/LSTM/Attention δίκτυα προσθέτουν πληροφορία στην πρόβλεψη της
 **5ήμερης απόδοσης του S&P 500** (δεδομένα από το 1990) πέρα από απλά στατιστικά μοντέλα.
 
-**Έκδοση:** v1.05
+**Έκδοση:** v1.06.3
 
 ## Βασικά ευρήματα
 
@@ -40,7 +40,8 @@ src/models/
   plot_return_distribution.py         γραφήματα και λεζάντες
   train_final_return.py               τελικό μοντέλο και πρόβλεψη επόμενης εβδομάδας
   check_mu_skill.py                   διερευνητικός έλεγχος του μ
-  walkforward_experiment.py, diagnostics.py   πειράματα κατεύθυνσης και διαγνωστικά
+  walkforward_experiment.py           walk-forward του ταξινομητή κατεύθυνσης
+  diff_mu_experiment.py               συμπληρωματικοί έλεγχοι του επιβλέποντα (διαφορές, μη σταθερό μ, έλεγχος προσήμων)
   train_classifier.py, evaluate.py    αρχικό Bi-LSTM (legacy, για σύγκριση)
 ```
 
@@ -48,8 +49,9 @@ src/models/
 
 ```bash
 python -m venv .venv
+source .venv/bin/activate        # macOS / Linux
 .venv\Scripts\activate          # Windows
-pip install torch numpy pandas scipy scikit-learn statsmodels matplotlib yfinance
+pip install -r requirements.txt
 ```
 
 ## Αναπαραγωγή (από τη ρίζα του repo)
@@ -74,6 +76,21 @@ python src/models/train_final_return.py
 
 Χρήσιμα flags: `--quick` (γρήγορος έλεγχος), `--models BiLSTM,LSTM,BiLSTM+Attn`,
 `--features {regime,base,regime_vix}`, και `--predict-only` στο `train_final_return.py`.
+
+## Συμπληρωματικοί έλεγχοι (v1.06)
+
+Ίδιο πρωτόκολλο με το κύριο πείραμα· πρώτες/δεύτερες διαφορές αντί για log returns,
+μ σταθερό / κυλιόμενο 252 ημερών / του μοντέλου, και μονόπλευρος έλεγχος προσήμων.
+Δεδομένα έως 6/11/2026, ίδια με την εργασία. Πίνακες: `results/tables/diffmu_*`.
+
+```bash
+D=data/processed/sp500_processed_long_to_20261106.csv
+python src/models/diff_mu_experiment.py --series logret --folds 20 --data $D
+python src/models/diff_mu_experiment.py --series diff1 --folds 20 --data $D
+python src/models/diff_mu_experiment.py --series diff2 --folds 20 --data $D
+python src/models/diff_mu_experiment.py --series logret --folds 20 --data $D --shuffle-labels --shuffle-seed 0
+python src/models/diff_mu_experiment.py --series logret --folds 20 --data $D --shuffle-labels --shuffle-seed 1
+```
 
 ## Επιφυλάξεις
 
